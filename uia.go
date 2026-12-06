@@ -16,6 +16,9 @@ import (
 var (
 	clsidCUIAutomation = guid{0xFF48DBA4, 0x60EF, 0x4201, [8]byte{0xAA, 0x87, 0x54, 0x10, 0x3E, 0xEF, 0x59, 0x4E}}
 	iidIUIAutomation   = guid{0x30CBE57D, 0xD9D0, 0x452A, [8]byte{0xAB, 0x13, 0x7A, 0xC5, 0xAC, 0x48, 0x25, 0xEE}}
+
+	oleaut32      = syscall.NewLazyDLL("oleaut32.dll")
+	pVariantClear = oleaut32.NewProc("VariantClear")
 )
 
 const (
@@ -29,6 +32,7 @@ const (
 	vCreateOrConditionFromNativeArry = 30
 	// IUIAutomationElement
 	vFindAllBuildCache          = 8
+	vGetCachedPropertyValue     = 12
 	vGetCachedControlType       = 53
 	vGetCachedBoundingRectangle = 75
 	// IUIAutomationElementArray
@@ -47,6 +51,7 @@ const (
 	propIsInvokeAvail         = 30031
 	propIsSelectionItemAvail  = 30036
 	propIsToggleAvail         = 30041
+	propLegacyDefaultAction   = 30100
 
 	ctButton      = 50000
 	ctCheckBox    = 50002
@@ -60,9 +65,11 @@ const (
 	ctTabItem     = 50019
 	ctText        = 50020
 	ctTreeItem    = 50024
+	ctDocument    = 50030
 	ctSplitButton = 50031
 
 	vtI4   = 3
+	vtBSTR = 8
 	vtBool = 11
 )
 
@@ -89,8 +96,9 @@ func comRelease(obj uintptr) {
 }
 
 type item struct {
-	r    rect
-	kind int32 // UIA control type
+	r      rect
+	kind   int32  // UIA control type
+	action string // MSAA default action ("jump", "press", "click ancestor", ...), may be empty
 }
 
 type uiaScanner struct {
@@ -122,9 +130,11 @@ func newScanner() (*uiaScanner, error) {
 		return v
 	}
 
+	// Things that act like links/buttons, plus the web page (Document) itself so
+	// we know where the page is and can ignore the browser's own toolbar.
 	var conds []uintptr
-	for _, ct := range []int32{ctButton, ctHyperlink, ctCheckBox, ctRadioButton, ctComboBox, ctEdit,
-		ctMenuItem, ctTabItem, ctSplitButton, ctTreeItem, ctSlider} {
+	for _, ct := range []int32{ctButton, ctHyperlink, ctCheckBox, ctRadioButton, ctComboBox,
+		ctMenuItem, ctTabItem, ctSplitButton, ctTreeItem, ctSlider, ctDocument} {
 		if c := propCond(propControlType, i4(ct)); c != 0 {
 			conds = append(conds, c)
 		}
@@ -156,11 +166,12 @@ func newScanner() (*uiaScanner, error) {
 	}
 	comCall(s.cache, vAddProperty, propBoundingRect)
 	comCall(s.cache, vAddProperty, propControlType)
+	comCall(s.cache, vAddProperty, propLegacyDefaultAction)
 	comCall(s.cache, vPutAutomationElementMode, 0) // AutomationElementMode_None: cached data only, much faster
 	return s, nil
 }
 
-// scan returns every on-screen clickable element inside the given top-level window.
+// scan returns every on-screen candidate element inside the given top-level window.
 func (s *uiaScanner) scan(hwnd uintptr) ([]item, error) {
 	var el uintptr
 	if hr := comCall(s.uia, vElementFromHandle, hwnd, uintptr(unsafe.Pointer(&el))); hr < 0 || el == 0 {
@@ -188,53 +199,154 @@ func (s *uiaScanner) scan(hwnd uintptr) ([]item, error) {
 		var it item
 		comCall(e, vGetCachedBoundingRectangle, uintptr(unsafe.Pointer(&it.r)))
 		comCall(e, vGetCachedControlType, uintptr(unsafe.Pointer(&it.kind)))
+		it.action = cachedString(e, propLegacyDefaultAction)
 		comRelease(e)
 		items = append(items, it)
 	}
 	return items, nil
 }
 
-// filterItems drops junk: tiny/offscreen boxes, page-sized containers, duplicates,
-// and text/images that just sit inside an already highlighted link or button.
+func cachedString(e uintptr, prop int32) string {
+	v := new(variant)
+	if hr := comCall(e, vGetCachedPropertyValue, uintptr(prop), uintptr(unsafe.Pointer(v))); hr < 0 {
+		return ""
+	}
+	defer pVariantClear.Call(uintptr(unsafe.Pointer(v)))
+	if v.VT != vtBSTR || v.Val == 0 {
+		return ""
+	}
+	p := uintptr(v.Val)
+	n := *(*uint32)(unsafe.Pointer(p - 4)) / 2 // BSTR length prefix, in bytes
+	if n > 256 {
+		n = 256
+	}
+	return syscall.UTF16ToString(unsafe.Slice((*uint16)(unsafe.Pointer(p)), n))
+}
+
+// ---- deciding what to highlight ----
+
+// "Strong" types are real controls (links, buttons, ...). Everything else that
+// matched (plain divs with a click handler, list items, ...) is "weak".
+func strongKind(k int32) bool {
+	switch k {
+	case ctHyperlink, ctButton, ctSplitButton, ctCheckBox, ctRadioButton, ctComboBox,
+		ctMenuItem, ctTabItem, ctTreeItem, ctSlider:
+		return true
+	}
+	return false
+}
+
+func area(r rect) int64 {
+	if r.w() <= 0 || r.h() <= 0 {
+		return 0
+	}
+	return int64(r.w()) * int64(r.h())
+}
+
+func intersect(a, b rect) rect {
+	r := rect{max(a.Left, b.Left), max(a.Top, b.Top), min(a.Right, b.Right), min(a.Bottom, b.Bottom)}
+	if r.Right < r.Left {
+		r.Right = r.Left
+	}
+	if r.Bottom < r.Top {
+		r.Bottom = r.Top
+	}
+	return r
+}
+
+func contains(outer, inner rect) bool {
+	return inner.Left >= outer.Left && inner.Top >= outer.Top && inner.Right <= outer.Right && inner.Bottom <= outer.Bottom
+}
+
+// filterItems keeps the individual things you'd click — the places where the
+// mouse pointer turns into a hand — and throws away containers.
 func filterItems(items []item, win rect) []item {
-	winArea := int64(win.w()) * int64(win.h())
-	seen := make(map[rect]bool, len(items))
-	var out, inner []item
+	// 1. Where is the web page? (Only highlight inside it, not the tab strip/toolbar.)
+	var pages []rect
+	var pageArea int64
 	for _, it := range items {
-		r := it.r
-		if r.w() < 4 || r.h() < 4 {
+		if it.kind != ctDocument {
 			continue
 		}
-		if r.Right <= win.Left || r.Bottom <= win.Top || r.Left >= win.Right || r.Top >= win.Bottom {
-			continue
-		}
-		if winArea > 0 && int64(r.w())*int64(r.h()) > winArea/2 {
-			continue
-		}
-		if seen[r] {
-			continue
-		}
-		seen[r] = true
-		if it.kind == ctText || it.kind == ctImage {
-			inner = append(inner, it)
-		} else {
-			out = append(out, it)
+		if r := intersect(it.r, win); r.w() > 80 && r.h() > 80 {
+			pages = append(pages, r)
+			pageArea = max(pageArea, area(r))
 		}
 	}
-	for _, t := range inner {
-		covered := false
-		for _, o := range out {
-			if t.r.Left >= o.r.Left && t.r.Top >= o.r.Top && t.r.Right <= o.r.Right && t.r.Bottom <= o.r.Bottom {
-				covered = true
-				break
+	if len(pages) == 0 {
+		pages, pageArea = []rect{win}, area(win)
+	}
+
+	// 2. Candidates, clipped to the page they sit in.
+	seen := make(map[rect]bool, len(items))
+	var cands []item
+	for _, it := range items {
+		if it.kind == ctDocument || it.kind == ctEdit {
+			continue // text boxes show a text cursor, not a hand
+		}
+		if strings.Contains(strings.ToLower(it.action), "ancestor") {
+			continue // only clickable because something around it is
+		}
+		var best rect
+		for _, p := range pages {
+			if c := intersect(it.r, p); area(c) > area(best) {
+				best = c
 			}
 		}
-		if !covered {
-			out = append(out, t)
+		if best.w() < 6 || best.h() < 6 {
+			continue
 		}
+		if area(best)*100 > pageArea*40 {
+			continue // covers a big chunk of the page: a container, not a button
+		}
+		if seen[best] {
+			continue
+		}
+		seen[best] = true
+		it.r = best
+		cands = append(cands, it)
 	}
-	if len(out) > 6000 {
-		out = out[:6000]
+	if len(cands) > 4000 {
+		cands = cands[:4000]
+	}
+
+	// 3. Text and pictures inside a link/button are part of that link/button.
+	var kept []item
+	for i, it := range cands {
+		if it.kind == ctText || it.kind == ctImage {
+			inside := false
+			for j, o := range cands {
+				if i != j && o.kind != ctText && o.kind != ctImage && contains(o.r, it.r) {
+					inside = true
+					break
+				}
+			}
+			if inside {
+				continue
+			}
+		}
+		kept = append(kept, it)
+	}
+
+	// 4. Anything that wraps several other clickable things is a section/wrapper
+	//    with a catch-all click handler (why whole pages used to light up). Drop it.
+	out := kept[:0:0]
+	for i, it := range kept {
+		limit := 2
+		if strongKind(it.kind) {
+			limit = 3
+		}
+		n := 0
+		for j, o := range kept {
+			if i != j && contains(it.r, o.r) && o.r != it.r {
+				if n++; n >= limit {
+					break
+				}
+			}
+		}
+		if n < limit {
+			out = append(out, it)
+		}
 	}
 	return out
 }

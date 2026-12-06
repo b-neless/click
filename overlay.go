@@ -21,8 +21,6 @@ var (
 	// premultiplied BGRA
 	colLinkFill   = premul(255, 196, 0, 46)
 	colLinkEdge   = premul(255, 196, 0, 255)
-	colInputFill  = premul(0, 200, 255, 40)
-	colInputEdge  = premul(0, 200, 255, 255)
 	colShadowEdge = premul(20, 20, 20, 150)
 )
 
@@ -131,14 +129,9 @@ func (o *overlay) draw(win rect, items []item) {
 	local := func(r rect) (int32, int32, int32, int32) {
 		return r.Left - win.Left, r.Top - win.Top, r.Right - win.Left, r.Bottom - win.Top
 	}
-	isInput := func(k int32) bool { return k == ctEdit || k == ctComboBox }
 	for _, it := range items {
 		x0, y0, x1, y1 := local(it.r)
-		c := colLinkFill
-		if isInput(it.kind) {
-			c = colInputFill
-		}
-		o.fill(x0, y0, x1, y1, c)
+		o.fill(x0, y0, x1, y1, colLinkFill)
 	}
 	for _, it := range items {
 		x0, y0, x1, y1 := local(it.r)
@@ -146,11 +139,7 @@ func (o *overlay) draw(win rect, items []item) {
 	}
 	for _, it := range items {
 		x0, y0, x1, y1 := local(it.r)
-		c := colLinkEdge
-		if isInput(it.kind) {
-			c = colInputEdge
-		}
-		o.ring(x0, y0, x1, y1, 2, c)
+		o.ring(x0, y0, x1, y1, 2, colLinkEdge)
 	}
 
 	dst := point{win.Left, win.Top}

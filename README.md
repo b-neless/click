@@ -12,13 +12,20 @@ Windows 10/11 (64-bit). Just run it — no install. It sits in the system tray a
 
 ## How to use
 
-- Open Chrome, Edge, Firefox, Brave, Opera, Vivaldi, Arc (or most other browsers) — clickable things get a box:
-  - **yellow** = something you can click
-  - **blue** = a text field you can type in
-- **Ctrl + Alt + H** turns highlighting on/off (or left-click the tray icon).
-- **Right-click the tray icon** to check for updates, open this page, or exit.
+- Open your browser (Chrome, Edge, Firefox, Brave, Opera, Vivaldi, Arc and most others). Every link and button on the page — the places where the mouse pointer turns into a **hand** — gets a **yellow box**.
+- Text boxes, the browser's own toolbar, and big page sections aren't boxed, so the page doesn't turn into one big yellow block.
+- The boxes disappear while you scroll and come back when the page settles.
 
-Boxes disappear while you scroll and come back when the page settles.
+### The click window
+
+When click starts, a small **click** window opens in the bottom-right corner and gets a button on your taskbar. It has two big buttons:
+
+- **Turn highlighting off / on** (shortcut: **Ctrl + Alt + H**)
+- **Close click** (shortcut: **Ctrl + Alt + Q**)
+
+Closing the window with its **X** also closes click. You can also right-click its taskbar button and choose **Close window**. If you minimize the window, click keeps running. To bring it back, click its taskbar button, click the tray icon, or open `click.exe` again.
+
+The right-click menu on the tray icon has the same options, plus **Check for updates**.
 
 ## Auto-update
 

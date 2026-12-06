@@ -260,3 +260,118 @@ func windowBounds(hwnd uintptr) rect {
 	pGetWindowRect.Call(hwnd, uintptr(unsafe.Pointer(&r)))
 	return r
 }
+
+// ---- extras for the control window ----
+
+var (
+	pBeginPaint               = user32.NewProc("BeginPaint")
+	pEndPaint                 = user32.NewProc("EndPaint")
+	pGetClientRect            = user32.NewProc("GetClientRect")
+	pInvalidateRect           = user32.NewProc("InvalidateRect")
+	pFillRect                 = user32.NewProc("FillRect")
+	pDrawTextW                = user32.NewProc("DrawTextW")
+	pSetCapture               = user32.NewProc("SetCapture")
+	pReleaseCapture           = user32.NewProc("ReleaseCapture")
+	pTrackMouseEvent          = user32.NewProc("TrackMouseEvent")
+	pSetCursor                = user32.NewProc("SetCursor")
+	pGetDpiForWindow          = user32.NewProc("GetDpiForWindow")
+	pAdjustWindowRectEx       = user32.NewProc("AdjustWindowRectEx")
+	pAdjustWindowRectExForDpi = user32.NewProc("AdjustWindowRectExForDpi")
+	pSystemParametersInfoW    = user32.NewProc("SystemParametersInfoW")
+	pSendMessageW             = user32.NewProc("SendMessageW")
+	pFindWindowW              = user32.NewProc("FindWindowW")
+	pToUnicodeEx              = user32.NewProc("ToUnicodeEx")
+	pMapVirtualKeyExW         = user32.NewProc("MapVirtualKeyExW")
+	pGetKeyboardLayout        = user32.NewProc("GetKeyboardLayout")
+	pCreateSolidBrush         = gdi32.NewProc("CreateSolidBrush")
+	pCreatePen                = gdi32.NewProc("CreatePen")
+	pGetStockObject           = gdi32.NewProc("GetStockObject")
+	pRoundRect                = gdi32.NewProc("RoundRect")
+	pEllipse                  = gdi32.NewProc("Ellipse")
+	pSetBkMode                = gdi32.NewProc("SetBkMode")
+	pSetTextColor             = gdi32.NewProc("SetTextColor")
+	pCreateFontW              = gdi32.NewProc("CreateFontW")
+	pCreateCompatibleBitmap   = gdi32.NewProc("CreateCompatibleBitmap")
+	pBitBlt                   = gdi32.NewProc("BitBlt")
+	pGetDeviceCaps            = gdi32.NewProc("GetDeviceCaps")
+)
+
+const (
+	wmSetCursor   = 0x0020
+	wmPaint       = 0x000F
+	wmEraseBkgnd  = 0x0014
+	wmSetIcon     = 0x0080
+	wmKeyDown     = 0x0100
+	wmMouseMove   = 0x0200
+	wmLButtonDown = 0x0201
+	wmMouseLeave  = 0x02A3
+	wmDpiChanged  = 0x02E0
+
+	wsOverlapped  = 0x00000000
+	wsCaption     = 0x00C00000
+	wsSysMenu     = 0x00080000
+	wsMinimizeBox = 0x00020000
+	cwUseDefault  = 0x80000000
+
+	swMinimize        = 6
+	swShowMinNoActive = 7
+	swRestore         = 9
+	swpNoZOrder       = 0x0004
+
+	htClient    = 1
+	idcHand     = 32649
+	tmeLeave    = 0x02
+	spiWorkArea = 0x0030
+	logPixelsX  = 88
+	srcCopy     = 0x00CC0020
+	nullBrush   = 5
+	iconSmall   = 0
+	iconBig     = 1
+
+	dtLeft       = 0x0000
+	dtRight      = 0x0002
+	dtVCenter    = 0x0004
+	dtWordBreak  = 0x0010
+	dtSingleLine = 0x0020
+	dtNoPrefix   = 0x0800
+	dtEndEllip   = 0x8000
+
+	vkTab    = 0x09
+	vkReturn = 0x0D
+	vkEscape = 0x1B
+	vkSpace  = 0x20
+)
+
+type paintStruct struct {
+	Hdc       uintptr
+	Erase     int32
+	Paint     rect
+	Restore   int32
+	IncUpdate int32
+	Reserved  [32]byte
+}
+
+type trackMouseEvent struct {
+	Size      uint32
+	Flags     uint32
+	Track     uintptr
+	HoverTime uint32
+}
+
+func rgb(r, g, b uint32) uintptr { return uintptr(r | g<<8 | b<<16) }
+
+// altGrTypes reports whether Ctrl+Alt+key types a character on the current
+// keyboard layout (e.g. Ctrl+Alt+Q is "@" on German keyboards). Such keys
+// must not be grabbed as global shortcuts.
+func altGrTypes(vk uintptr) bool {
+	if pToUnicodeEx.Find() != nil {
+		return false
+	}
+	hkl, _, _ := pGetKeyboardLayout.Call(0)
+	sc, _, _ := pMapVirtualKeyExW.Call(vk, 0, hkl)
+	var ks [256]byte
+	ks[0x11], ks[0x12], ks[0xA2], ks[0xA5] = 0x80, 0x80, 0x80, 0x80 // Ctrl, Alt, LCtrl, RAlt
+	var buf [8]uint16
+	n, _, _ := pToUnicodeEx.Call(vk, sc, uintptr(unsafe.Pointer(&ks[0])), uintptr(unsafe.Pointer(&buf[0])), 8, 4, hkl)
+	return int32(n) < 0 || (int32(n) > 0 && buf[0] >= 0x20)
+}

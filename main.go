@@ -33,11 +33,13 @@ const (
 	timerWatch  = 1
 	timerRescan = 2
 	hotkeyID    = 1
+	quitKeyID   = 2
 
 	menuToggle = 1
 	menuUpdate = 2
 	menuGitHub = 3
 	menuExit   = 4
+	menuWindow = 5
 )
 
 type scanResult struct {
@@ -51,6 +53,7 @@ type app struct {
 	exe     string
 	ctl     uintptr
 	ov      *overlay
+	panel   *panel
 	enabled atomic.Bool
 	latest  atomic.Pointer[scanResult]
 	trigger chan struct{}
@@ -61,6 +64,7 @@ type app struct {
 	invalidatedAt  time.Time
 	shownCount     int
 	hotkeyOK       bool
+	quitKeyOK      bool
 	taskbarCreated uint32
 	mutex          uintptr
 	iconOn         uintptr
@@ -106,6 +110,12 @@ func main() {
 
 	mutex := singleInstance(updatedFrom != "")
 	if mutex == 0 {
+		// Already running: bring its window back instead of starting twice.
+		if h, _, _ := pFindWindowW.Call(uintptr(unsafe.Pointer(u16(panelClass))), 0); h != 0 {
+			pShowWindow.Call(h, swRestore)
+			pSetForegroundWindow.Call(h)
+			return
+		}
 		messageBox("click is already running — look for its icon in the system tray (bottom-right).", "click", mbOK|mbIconInfo)
 		return
 	}
@@ -131,9 +141,21 @@ func main() {
 
 	tc, _, _ := pRegisterWindowMessageW.Call(uintptr(unsafe.Pointer(u16("TaskbarCreated"))))
 	a.taskbarCreated = uint32(tc)
-	r, _, _ := pRegisterHotKey.Call(a.ctl, hotkeyID, modControl|modAlt|modNoRepeat, 'H')
-	a.hotkeyOK = r != 0
+	// Global shortcuts, unless Ctrl+Alt+<key> types a character on this keyboard layout.
+	if !altGrTypes('H') {
+		r, _, _ := pRegisterHotKey.Call(a.ctl, hotkeyID, modControl|modAlt|modNoRepeat, 'H')
+		a.hotkeyOK = r != 0
+	}
+	if !altGrTypes('Q') {
+		r, _, _ := pRegisterHotKey.Call(a.ctl, quitKeyID, modControl|modAlt|modNoRepeat, 'Q')
+		a.quitKeyOK = r != 0
+	}
 	a.addTrayIcon()
+	show := uintptr(swShowNormal)
+	if updatedFrom != "" && !newerVersion("1.1.0", updatedFrom) {
+		show = swShowMinNoActive // came back after an auto-update: stay out of the way
+	}
+	newPanel(inst, a.iconOn, show)
 	pSetTimer.Call(a.ctl, timerWatch, 100, 0)
 
 	go a.scanLoop()
@@ -142,16 +164,9 @@ func main() {
 		go a.updateLoop()
 	}
 
-	switch {
-	case updatedFrom != "":
+	if updatedFrom != "" {
 		log.Printf("updated from %s to %s", updatedFrom, version)
 		a.notify("click updated", "Now running "+versionLabel()+".")
-	case firstRun():
-		hint := "Ctrl+Alt+H turns it on and off."
-		if !a.hotkeyOK {
-			hint = "Click the tray icon to turn it on and off."
-		}
-		a.notify("click is running", "Clickable things in your browser are now highlighted. "+hint+" Right-click the tray icon for options.")
 	}
 	log.Printf("click %s started (%s)", versionLabel(), exe)
 
@@ -203,15 +218,6 @@ func setupLog() {
 	}
 }
 
-func firstRun() bool {
-	p := filepath.Join(dataDir(), "seen")
-	if _, err := os.Stat(p); err == nil {
-		return false
-	}
-	os.WriteFile(p, []byte(version), 0o644)
-	return true
-}
-
 func logPanic(where string) {
 	if r := recover(); r != nil {
 		log.Printf("panic in %s: %v\n%s", where, r, debug.Stack())
@@ -223,12 +229,16 @@ func logPanic(where string) {
 func ctlWndProc(hwnd, m, w, l uintptr) uintptr {
 	switch uint32(m) {
 	case wmHotkey:
-		a.toggle()
+		if w == quitKeyID {
+			a.quit()
+		} else {
+			a.toggle()
+		}
 		return 0
 	case wmTray:
 		switch uint32(l) {
 		case wmLButtonUp:
-			a.toggle()
+			a.panel.show()
 		case wmRButtonUp:
 			a.showMenu()
 		}
@@ -341,6 +351,15 @@ func (a *app) toggle() {
 		a.watch()
 	}
 	a.updateTray()
+	a.panel.invalidate()
+}
+
+// quit closes click completely.
+func (a *app) quit() {
+	if a.panel != nil && a.panel.hwnd != 0 {
+		pDestroyWindow.Call(a.panel.hwnd)
+	}
+	pDestroyWindow.Call(a.ctl)
 }
 
 func (a *app) showMenu() {
@@ -360,12 +379,13 @@ func (a *app) showMenu() {
 	if a.hotkeyOK {
 		label += "\tCtrl+Alt+H"
 	}
+	add(mfString, menuWindow, "Open click window")
 	add(toggleFlags, menuToggle, label)
 	add(mfString, menuUpdate, "Check for updates")
 	add(mfString, menuGitHub, "Open GitHub page")
 	add(mfSeparator, 0, "")
 	add(mfString|mfGrayed, 0, "click "+versionLabel())
-	add(mfString, menuExit, "Exit")
+	add(mfString, menuExit, "Close click")
 
 	var pt point
 	pGetCursorPos.Call(uintptr(unsafe.Pointer(&pt)))
@@ -381,8 +401,10 @@ func (a *app) showMenu() {
 		go a.checkUpdate(true)
 	case menuGitHub:
 		pShellExecuteW.Call(0, uintptr(unsafe.Pointer(u16("open"))), uintptr(unsafe.Pointer(u16(repoURL))), 0, 0, swShowNormal)
+	case menuWindow:
+		a.panel.show()
 	case menuExit:
-		pDestroyWindow.Call(a.ctl)
+		a.quit()
 	}
 }
 
@@ -397,7 +419,7 @@ func (a *app) restart() {
 		a.notify("click updated", "Restart click to start using the new version.")
 		return
 	}
-	pDestroyWindow.Call(a.ctl)
+	a.quit()
 }
 
 // ---------------- tray icon ----------------
@@ -441,6 +463,7 @@ func (a *app) updateTray() {
 	a.nid.Icon = a.icon()
 	copyU16(a.nid.Tip[:], a.tip())
 	pShellNotifyIconW.Call(nimModify, uintptr(unsafe.Pointer(&a.nid)))
+	a.panel.setIcon(a.nid.Icon)
 }
 
 func (a *app) removeTrayIcon() {

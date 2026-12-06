@@ -17,3 +17,10 @@ var (
 	_ [unsafe.Sizeof(variant{}) - 24]struct{}
 	_ [24 - unsafe.Sizeof(variant{})]struct{}
 )
+
+var (
+	_ [unsafe.Sizeof(paintStruct{}) - 72]struct{}
+	_ [72 - unsafe.Sizeof(paintStruct{})]struct{}
+	_ [unsafe.Sizeof(trackMouseEvent{}) - 24]struct{}
+	_ [24 - unsafe.Sizeof(trackMouseEvent{})]struct{}
+)
