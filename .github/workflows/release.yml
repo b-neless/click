@@ -1,0 +1,53 @@
+name: release
+
+# Builds click.exe and publishes a GitHub Release whenever VERSION holds a
+# version that hasn't been released yet. Running copies of click update from it.
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Read version
+        id: v
+        run: echo "version=$(tr -d ' \r\n' < VERSION)" >> "$GITHUB_OUTPUT"
+
+      - name: Skip if already released
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release view "v${{ steps.v.outputs.version }}" >/dev/null 2>&1; then
+            echo "v${{ steps.v.outputs.version }} already released — bump VERSION to ship an update."
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: actions/setup-go@v5
+        if: steps.check.outputs.skip != 'true'
+        with:
+          go-version-file: go.mod
+
+      - name: Build click.exe
+        if: steps.check.outputs.skip != 'true'
+        env:
+          GOOS: windows
+          GOARCH: amd64
+          CGO_ENABLED: "0"
+        run: go build -trimpath -ldflags "-s -w -H windowsgui -X main.version=${{ steps.v.outputs.version }}" -o click.exe .
+
+      - name: Publish release
+        if: steps.check.outputs.skip != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "v${{ steps.v.outputs.version }}" click.exe \
+            --title "click v${{ steps.v.outputs.version }}" \
+            --notes "Download **click.exe** below. Already running click? It will update itself within a few hours (or right-click the tray icon → Check for updates)."
